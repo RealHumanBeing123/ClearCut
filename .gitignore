@@ -1,0 +1,9 @@
+.venv/
+.uvtool/
+__pycache__/
+build/
+dist/
+*.spec
+*.pyc
+.pytest_cache/
+models/
