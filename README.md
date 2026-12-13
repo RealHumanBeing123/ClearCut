@@ -21,6 +21,8 @@ download of an AI model it works with no internet.
   It never overwrites: if `photo_cutout.png` exists, the next one is `photo_cutout (2).png`.
 - Dark mode: **View > Theme**.
 
+<img width="1920" height="1049" alt="cc2" src="https://github.com/user-attachments/assets/b0a3d18e-2910-49ef-867e-b6ac73b3deb8" />
+
 ## How to run it (Windows)
 
 1. Double-click `install_and_run.bat` the first time. It uses your Python 3.11 to 3.13 if you have one; otherwise it
@@ -34,6 +36,8 @@ The first time, ClearCut has no AI model yet. Three ways to get one: click **Dow
 left panel, use **File > Download AI models...** (shows all models, with Stop and Continue), or answer Yes when ClearCut asks
 after you add pictures. If something ever goes wrong, ClearCut writes the details to `crash.log` in
 `%APPDATA%\ClearCut` and shows a message instead of closing. If the normal file window misbehaves, use
+I added a few other models because I thought that it would be interesting, but they are not that good aside from the 'good' one.
+
 **File > Add pictures (simple file chooser)...**.
 
 ## Which model?
