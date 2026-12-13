@@ -28,6 +28,14 @@ download of an AI model it works with no internet.
 2. Next time, double-click `run_clearcut.bat`.
 3. For a normal program, double-click `build_exe.bat`; the result appears in `dist\ClearCut`.
 
+## Downloading the AI model
+
+The first time, ClearCut has no AI model yet. Three ways to get one: click **Download this AI model** under "AI model" in the
+left panel, use **File > Download AI models...** (shows all models, with Stop and Continue), or answer Yes when ClearCut asks
+after you add pictures. If something ever goes wrong, ClearCut writes the details to `crash.log` in
+`%APPDATA%\ClearCut` and shows a message instead of closing. If the normal file window misbehaves, use
+**File > Add pictures (simple file chooser)...**.
+
 ## Which model?
 
 | Model | Download | Best for |

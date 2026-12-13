@@ -1,7 +1,10 @@
 """The ClearCut window."""
+import faulthandler
 import os
 import sys
+import threading
 import time
+import traceback
 from dataclasses import dataclass, field, replace
 
 import cv2
@@ -9,7 +12,7 @@ import numpy as np
 from PySide6.QtCore import QPointF, QRectF, QSettings, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (QAction, QColor, QDesktopServices, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen,
                            QPixmap)
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QFileDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog,
                                QGroupBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
                                QProgressBar, QPushButton, QRadioButton, QScrollArea, QSlider, QVBoxLayout, QWidget)
 
@@ -33,7 +36,7 @@ class Job:
 
 
 def to_qimage(arr):
-    arr = np.ascontiguousarray(arr)
+    arr = np.array(arr, dtype=np.uint8, order="C", copy=True)      # our own writable copy (never a read-only view)
     h, w, c = arr.shape
     return QImage(arr.data, w, h, w * c, QImage.Format_RGB888 if c == 3 else QImage.Format_RGBA8888).copy()
 
@@ -41,8 +44,11 @@ def to_qimage(arr):
 def thumb_icon(rgb, side=56):
     h, w = rgb.shape[:2]
     s = side / max(h, w)
-    small = cv2.resize(rgb, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA)
-    return QIcon(QPixmap.fromImage(to_qimage(small)))
+    try:
+        small = cv2.resize(rgb, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA)
+        return QIcon(QPixmap.fromImage(to_qimage(small)))
+    except Exception:
+        return QIcon()                                            # a missing thumbnail must never stop a picture from being added
 
 
 # ---------------------------------------------------------------- background jobs
@@ -246,6 +252,64 @@ class Canvas(QWidget):
             p.drawEllipse(self.mouse, self.radius, self.radius)
 
 
+class ModelsDialog(QDialog):
+    """Lists every AI model: is it downloaded, and a button to download it."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle("AI models")
+        self.setMinimumWidth(560)
+        lay = QVBoxLayout(self)
+        intro = QLabel("ClearCut needs one AI model to find the subject of a picture. Download the one you want once; after that "
+                       "ClearCut works without internet. A stopped download continues where it stopped.")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        self.rows = {}
+        for m in models.MODELS:
+            row = QHBoxLayout()
+            name = QLabel(f"<b>{m.label.split(' - ')[0]}</b><br><span style='color:gray'>{m.note}</span>")
+            name.setWordWrap(True)
+            status = QLabel()
+            status.setMinimumWidth(110)
+            btn = QPushButton("Download")
+            btn.clicked.connect(lambda _=False, k=m.key: self.win.download_model(k))
+            row.addWidget(name, 1)
+            row.addWidget(status)
+            row.addWidget(btn)
+            lay.addLayout(row)
+            self.rows[m.key] = (status, btn)
+        self.progress = QLabel("")
+        lay.addWidget(self.progress)
+        bottom = QHBoxLayout()
+        self.stop = QPushButton("Stop download")
+        self.stop.clicked.connect(self.win.cancel_download)
+        folder = QPushButton("Open the models folder")
+        folder.clicked.connect(self.win.open_models)
+        close = QPushButton("Close")
+        close.clicked.connect(self.accept)
+        for b in (self.stop, folder):
+            bottom.addWidget(b)
+        bottom.addStretch()
+        bottom.addWidget(close)
+        lay.addLayout(bottom)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(400)
+        self.refresh()
+
+    def refresh(self):
+        busy = self.win.downloader is not None
+        for key, (status, btn) in self.rows.items():
+            ready = models.is_ready(key)
+            part = models.path_of(key).with_name(models.BY_KEY[key].file + ".part")
+            status.setText("Downloaded ✓" if ready else ("Half downloaded" if part.exists() else "Not downloaded"))
+            btn.setText("Downloaded" if ready else ("Continue" if part.exists() else f"Download ({models.BY_KEY[key].size / 1e6:.0f} MB)"))
+            btn.setEnabled(not ready and not busy)
+        self.stop.setEnabled(busy)
+        self.progress.setText(self.win.status.text() if busy else "")
+
+
 # ---------------------------------------------------------------- the window
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -305,6 +369,10 @@ class MainWindow(QMainWindow):
         self.model_note.setStyleSheet("color: gray;")
         v.addWidget(self._labeled("AI model", self.model))
         v.addWidget(self.model_note)
+        self.dl_btn = QPushButton()
+        self.dl_btn.setToolTip("Downloads the selected AI model once. After that ClearCut works without internet.")
+        self.dl_btn.clicked.connect(self.download_clicked)
+        v.addWidget(self.dl_btn)
         self.crisp = self._slider(v, "Edge crispness", -100, 100, 30, "Softer edge  <->  crisper edge")
         self.shift = self._slider(v, "Shrink / grow edge", -20, 20, 0, "Negative removes a thin outline of the old background")
         self.soft = self._slider(v, "Edge softness", 0, 20, 0, "Blurs the edge a little for a natural look")
@@ -448,10 +516,13 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self.bar)
 
         fm = self.menuBar().addMenu("&File")
-        for text, key, fn in (("Add pictures...", QKeySequence.Open, self.add_dialog), ("Paste picture", QKeySequence.Paste, self.paste),
+        for text, key, fn in (("Add pictures...", QKeySequence.Open, self.add_dialog),
+                              ("Add pictures (simple file chooser)...", None, lambda: self.add_dialog(native=False)),
+                              ("Download AI models...", None, self.show_models), ("Paste picture", QKeySequence.Paste, self.paste),
                               ("Save this picture", QKeySequence.Save, lambda: self.save([self.current])), ("Quit", QKeySequence.Quit, self.close)):
             a = QAction(text, self)
-            a.setShortcut(key)
+            if key is not None:
+                a.setShortcut(key)
             a.triggered.connect(fn)
             fm.addAction(a)
         em = self.menuBar().addMenu("&Edit")
@@ -461,7 +532,8 @@ class MainWindow(QMainWindow):
         em.addAction(a)
         theme.add_menu(self, self.settings)
         hm = self.menuBar().addMenu("&Help")
-        for text, fn in (("Tips for better results", self.tips), ("Open the models folder", self.open_models), ("About", self.about)):
+        for text, fn in (("Tips for better results", self.tips), ("Download AI models...", self.show_models),
+                         ("Open the models folder", self.open_models), ("About", self.about)):
             a = QAction(text, self)
             a.triggered.connect(fn)
             hm.addAction(a)
@@ -556,6 +628,17 @@ class MainWindow(QMainWindow):
             self.model.setItemData(i, m.label, Qt.ToolTipRole)
         m = models.BY_KEY[self.model.currentData()]
         self.model_note.setText(m.note + ("" if models.is_ready(m.key) else " Downloaded once, then it works offline."))
+        self.update_dl_button()
+
+    def update_dl_button(self):
+        m = models.BY_KEY[self.model.currentData()]
+        if self.downloader is not None:
+            self.dl_btn.setText("Stop the download")
+            self.dl_btn.setVisible(True)
+        else:
+            self.dl_btn.setText(f"Download this AI model ({m.size / 1e6:.0f} MB)")
+            self.dl_btn.setVisible(not models.is_ready(m.key))
+        self.dl_btn.setEnabled(self.saver is None)
 
     def model_picked(self, *_):
         """You chose another AI model: ask it again for every picture."""
@@ -585,6 +668,7 @@ class MainWindow(QMainWindow):
         self.color_btn.setEnabled(self.bg_kind() == "color")
         self.image_btn.setEnabled(self.bg_kind() == "image")
         self.model.setEnabled(self.finder is None and self.downloader is None)
+        self.update_dl_button()
         self.hint.setText("Paint with Keep / Erase to fix mistakes. Mouse wheel zooms, right mouse button moves the picture." if ready else "")
 
     # ---------- picture list
@@ -595,10 +679,11 @@ class MainWindow(QMainWindow):
     def dropEvent(self, e):
         self.add_paths([u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()])
 
-    def add_dialog(self):
+    def add_dialog(self, native=True):
         pattern = " ".join("*" + x for x in sorted(imageio.IMAGE_EXTS))
-        found, _ = QFileDialog.getOpenFileNames(self, "Choose pictures", self.settings.value("last_dir", os.path.expanduser("~")),
-                                                f"Pictures ({pattern});;All files (*)")
+        opts = QFileDialog.Option.DontUseNativeDialog if native is False else QFileDialog.Option(0)
+        found, _ = QFileDialog.getOpenFileNames(self, "Choose pictures", str(self.settings.value("last_dir", os.path.expanduser("~"))),
+                                                f"Pictures ({pattern});;All files (*)", options=opts)
         if found:
             self.settings.setValue("last_dir", os.path.dirname(found[0]))
             self.add_paths(found)
@@ -636,16 +721,30 @@ class MainWindow(QMainWindow):
             except Exception:
                 bad.append(os.path.basename(p))
                 continue
-            self.jobs.append(Job(p))
-            item = QListWidgetItem(thumb_icon(small), "")
-            self.files.addItem(item)
+            icon = thumb_icon(small)
+            self.files.blockSignals(True)                  # no half-finished state while the new row is added
+            try:
+                self.jobs.append(Job(p))
+                self.files.addItem(QListWidgetItem(icon, ""))
+            finally:
+                self.files.blockSignals(False)
             self.refresh_item(len(self.jobs) - 1)
             have.add(p)
         if bad:
             QMessageBox.warning(self, "Some files were skipped", "These could not be opened as pictures:\n" + "\n".join(bad[:10]))
         if self.jobs and self.files.currentRow() < 0:
             self.files.setCurrentRow(0)
-        self.ensure_model_then_work()
+        if self.jobs:
+            self.status.setText(f"{len(self.jobs)} picture(s) added.")
+            QTimer.singleShot(0, self.after_add)           # after the click has been fully handled
+
+    def after_add(self):
+        if not self.jobs:
+            return
+        if models.is_ready(self.model.currentData()):
+            self.queue_work()
+        else:
+            self.ask_download()
 
     def refresh_item(self, i):
         j = self.jobs[i]
@@ -682,14 +781,40 @@ class MainWindow(QMainWindow):
         if models.is_ready(key):
             self.queue_work()
             return
-        if self.downloader is None and self.jobs:
+        self.ask_download()
+
+    def ask_download(self):
+        key = self.model.currentData()
+        if self.downloader is None and self.jobs and not models.is_ready(key):
             m = models.BY_KEY[key]
-            if QMessageBox.question(self, "Download the AI model",
-                                    f"ClearCut needs the \"{m.label}\" AI model once (about {m.size / 1e6:.0f} MB).\n"
-                                    "After that it works without internet.\n\nDownload it now?") == QMessageBox.Yes:
+            box = QMessageBox(QMessageBox.Question, "Download the AI model",
+                              f"ClearCut needs the \"{m.label}\" AI model once (about {m.size / 1e6:.0f} MB).\n"
+                              "After that it works without internet.\n\nDownload it now?",
+                              QMessageBox.Yes | QMessageBox.No, self)
+            box.setInformativeText("You can also download it later with the button under \"AI model\", or from File > Download AI models.")
+            if box.exec() == QMessageBox.Yes:
                 self.begin_download(key)
 
+    def download_clicked(self):
+        if self.downloader is not None:
+            self.cancel_download()
+        else:
+            self.begin_download(self.model.currentData())
+
+    def download_model(self, key):
+        if self.downloader is None and not models.is_ready(key):
+            self.begin_download(key)
+
+    def cancel_download(self):
+        if self.downloader is not None:
+            self.downloader.cancel()
+
+    def show_models(self):
+        ModelsDialog(self).exec()
+
     def begin_download(self, key):
+        if self.downloader is not None or models.is_ready(key):
+            return
         self.downloader = Downloader(key)
         d = self.downloader
         d.progress.connect(lambda done, total: (self.bar.setValue(int(1000 * done / total)),
@@ -718,7 +843,9 @@ class MainWindow(QMainWindow):
             return
         key = self.model.currentData()
         if not models.is_ready(key):
-            self.canvas.message = "Choose a model and press Save/Add again to download it."
+            self.canvas.message = ("The AI model is not downloaded yet.\n"
+                                   "Click \"Download this AI model\" on the left (or File > Download AI models).")
+            self.canvas.update()
             return
         order = list(range(len(self.jobs)))
         if self.current is not None:                      # the picture you are looking at goes first
@@ -923,8 +1050,39 @@ class MainWindow(QMainWindow):
         super().closeEvent(e)
 
 
+def install_crash_log():
+    """Any error (even a hard crash) is written to crash.log in ClearCut's folder, and Python errors are shown in a window
+    instead of the program just disappearing."""
+    log = paths.app_home() / "crash.log"
+    try:
+        faulthandler.enable(open(log, "a", buffering=1))
+    except Exception:
+        pass
+
+    def report(kind, value, tb):
+        text = "".join(traceback.format_exception(kind, value, tb))
+        try:
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n{text}")
+        except Exception:
+            pass
+        sys.stderr.write(text)
+        try:
+            if QApplication.instance() and threading.current_thread() is threading.main_thread():
+                QMessageBox.critical(None, "ClearCut hit a problem",
+                                     f"Something went wrong, but ClearCut is still running.\n\n{kind.__name__}: {value}\n\n"
+                                     f"Details were saved in:\n{log}")
+        except Exception:
+            pass
+
+    sys.excepthook = report
+    threading.excepthook = lambda a: report(a.exc_type, a.exc_value, a.exc_traceback)
+    return log
+
+
 def run():
     app = QApplication(sys.argv)
+    install_crash_log()
     app.setApplicationName("ClearCut")
     theme.init(QSettings(ORG, ORG))
     w = MainWindow()
