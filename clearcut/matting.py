@@ -3,7 +3,7 @@
 import cv2
 import numpy as np
 
-from . import models
+from . import models, refine
 
 
 def _prepare(rgb, m):
@@ -24,8 +24,44 @@ def raw_alpha(rgb, key=models.DEFAULT, root=None):
     return (out - lo) / (hi - lo) if hi - lo > 1e-8 else np.zeros_like(out)
 
 
-def predict_alpha(rgb, key=models.DEFAULT, root=None):
+def _plain(rgb, key, root):
     """The AI's answer stretched to the picture's own size: float32 0..1, shape (H, W)."""
     a = raw_alpha(rgb, key, root)
     h, w = rgb.shape[:2]
     return np.clip(cv2.resize(a, (w, h), interpolation=cv2.INTER_CUBIC if max(h, w) > a.shape[0] else cv2.INTER_AREA), 0, 1)
+
+
+def _only_people(rgb, alpha, helper, root):
+    """Keeps the separate objects of `alpha` that are mostly people, and drops the others (a dog, a chair, the table ...).
+    Whole objects are kept or dropped, so nothing is cut off with a straight line. If the helper sees nobody, nothing is removed."""
+    people = _plain(rgb, helper, root) > 0.5
+    if people.mean() < 0.015:
+        return alpha
+    h, w = alpha.shape
+    k = max(3, int(max(h, w) * 0.02)) | 1
+    near = cv2.dilate(people.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))) > 0
+    solid = (alpha > 0.5).astype(np.uint8)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(solid, connectivity=8)
+    keep = np.zeros((h, w), np.uint8)
+    for i in range(1, n):
+        comp = lab == i
+        if (comp & near).sum() >= 0.3 * st[i, cv2.CC_STAT_AREA]:
+            keep[comp] = 1
+    if not keep.any():
+        return alpha
+    r = max(3, int(max(h, w) * 0.006)) | 1                    # the soft edge pixels around the kept objects stay
+    zone = cv2.dilate(keep, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r, r))).astype(np.float32)
+    return alpha * cv2.GaussianBlur(zone, (0, 0), r / 3.0).clip(0, 1) * 1.0 + 0.0
+
+
+def predict_alpha(rgb, key=models.DEFAULT, root=None):
+    """The finished answer for the whole picture: float32 0..1, shape (H, W)."""
+    m = models.BY_KEY[key]
+    a = _plain(rgb, key, root)
+    if m.extra:
+        a = _only_people(rgb, a, m.extra, root)
+    if m.guide:
+        a = refine.sharpen_to_picture(rgb, a, m.guide)
+    if m.cleanup:
+        a = refine.clean_mask(a)
+    return a.astype(np.float32)

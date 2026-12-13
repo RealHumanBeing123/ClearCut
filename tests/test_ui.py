@@ -185,7 +185,7 @@ def test_stop_download_keeps_partial_file(fresh, app):
     win, _ = fresh
     win.model.setCurrentIndex(win.model.findData("standard"))
     win.dl_btn.click()
-    assert wait(app, lambda: models.path_of("standard").with_name("silueta.onnx.part").exists(), 60)
+    assert wait(app, lambda: models.path_of("standard").with_name("u2net.onnx.part").exists(), 60)
     win.dl_btn.click()                                           # now says "Stop the download"
     assert wait(app, lambda: win.downloader is None, 30)
     assert not models.is_ready("standard") and win.dl_btn.isVisibleTo(win)

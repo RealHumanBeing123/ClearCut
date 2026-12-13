@@ -199,7 +199,7 @@ def test_download_unreachable_server_message(tmp_path, hub):
 
 
 def test_model_table_is_consistent():
-    assert models.DEFAULT in models.BY_KEY and len({m.file for m in models.MODELS}) == len(models.MODELS)
+    assert models.DEFAULT in models.BY_KEY and len({m.key for m in models.MODELS}) == len(models.MODELS)
     for m in models.MODELS:
         assert len(m.sha256) == 64 and m.size > 1_000_000 and m.input_size in (320, 1024)
 
@@ -303,3 +303,73 @@ def test_cli_cut_and_unknown_option(tmp_path, capsys):
     assert out[5, 5, 1] > 200 and out[5, 5, 0] < 60                     # green background where the table was
     assert cli.main(["cut", str(src), "--bg", "purple"]) == 2
     assert cli.main(["cut", str(tmp_path / "missing.jpg"), "-o", str(tmp_path)]) == 1
+
+
+# ------------------------------------------------------------------ the improvements for the smaller models
+def test_two_part_model_downloads_both_and_reports_one_progress(hub, tmp_path, monkeypatch):
+    helper = models.Model("helper", "h", "h", "helper_tiny.onnx", len(DATA), hashlib.sha256(DATA).hexdigest(), 320, "max",
+                          (0, 0, 0), (1, 1, 1), "minmax", "test")
+    main = models.Model("twin", "t", "t", "twin_tiny.onnx", len(DATA), hashlib.sha256(DATA).hexdigest(), 320, "max",
+                        (0, 0, 0), (1, 1, 1), "minmax", "test", extra="helper")
+    monkeypatch.setitem(models.BY_KEY, "helper", helper)
+    monkeypatch.setitem(models.BY_KEY, "twin", main)
+    assert models.parts("twin") == ["helper", "twin"] and models.total_size("twin") == 2 * len(DATA)
+    seen = []
+    models.download("twin", progress=lambda d, t: seen.append((d, t)), root=tmp_path, base=hub)
+    assert models.is_ready("twin", tmp_path) and models.is_ready("helper", tmp_path)
+    assert seen[-1] == (2 * len(DATA), 2 * len(DATA)) and [d for d, _ in seen] == sorted(d for d, _ in seen)
+    assert models.missing_size("twin", tmp_path) == 0
+
+
+def test_people_needs_both_files():
+    p = models.BY_KEY["people"]
+    assert p.extra == "_people_finder" and models.parts("people") == ["_people_finder", "people"]
+    assert "_people_finder" not in [m.key for m in models.MODELS]
+    assert models.path_of("people").name == models.path_of("good").name        # shares the 'Good' file: no second copy
+
+
+def test_clean_mask_fills_small_holes_and_removes_specks_but_keeps_real_gaps():
+    from clearcut import refine
+    a = np.zeros((200, 200), np.float32)
+    a[40:160, 40:160] = 1
+    a[90:94, 90:94] = 0                       # a small hole inside the subject
+    a[10:13, 10:13] = 1                       # a speck far away
+    a[40:160, 98:102] = 0                     # a gap that cuts through to the outside (not a hole)
+    out = refine.clean_mask(a)
+    assert out[91, 91] == 1 and out[11, 11] == 0 and out[100, 100] == 0 and out[100, 60] == 1
+
+
+def test_sharpen_to_picture_snaps_a_blurry_edge_to_the_real_edge():
+    from clearcut import refine
+    rgb = np.zeros((600, 600, 3), np.uint8)
+    rgb[:, 300:] = 255                                             # real edge at x = 300
+    blurry = cv2.GaussianBlur((rgb[..., 0] > 0).astype(np.float32), (0, 0), 2.5)   # about what a 320 px AI gives for this size
+    sharp = refine.sharpen_to_picture(rgb, blurry, 1.0)
+    width = lambda a: int(((a > 0.1) & (a < 0.9))[300].sum())
+    assert width(sharp) < width(blurry) / 2 and sharp[300, 250] < 0.05 and sharp[300, 350] > 0.95
+
+
+@pytest.mark.skipif(not (models.is_ready("standard") and models.is_ready("fast")), reason="models not downloaded")
+def test_smaller_models_have_no_holes_in_a_solid_object():
+    from skimage import data
+    rgb = cv2.resize(data.astronaut(), (384, 384))
+    for key in ("fast", "standard"):
+        a = engine.find_subject(rgb, engine.Settings(model=key))
+        solid = (a > 0.5).astype(np.uint8)
+        n, lab, st, _ = cv2.connectedComponentsWithStats(1 - solid, connectivity=4)
+        holes = [st[i, cv2.CC_STAT_AREA] for i in range(1, n)
+                 if not (st[i, 0] == 0 or st[i, 1] == 0 or st[i, 0] + st[i, 2] >= 384 or st[i, 1] + st[i, 3] >= 384)]
+        assert all(h > 0.004 * 384 * 384 for h in holes), (key, holes)
+
+
+@pytest.mark.skipif(not models.is_ready("people"), reason="people model not downloaded")
+def test_people_model_keeps_whole_objects_and_falls_back_to_good_without_people():
+    from skimage import data
+    rgb = cv2.resize(data.astronaut(), (384, 384))
+    a = engine.find_subject(rgb, engine.Settings(model="people"))
+    assert 0.25 < (a > 0.5).mean() < 0.95
+    flat = np.full((200, 200, 3), 128, np.uint8)
+    flat[60:140, 60:140] = (200, 30, 30)
+    b = engine.find_subject(flat, engine.Settings(model="people"))
+    g = engine.find_subject(flat, engine.Settings(model="good"))
+    assert abs(float((b > 0.5).mean()) - float((g > 0.5).mean())) < 0.25     # no person found: behaves like 'Good'

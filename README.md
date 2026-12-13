@@ -44,17 +44,24 @@ I added a few other models because I thought that it would be interesting, but t
 
 | Model | Download | Best for |
 |---|---|---|
-| Fast | 4.6 MB | simple pictures, quick previews (a little halo is common) |
-| Standard | 44 MB | everyday use |
+| Fast | 4.6 MB | quick drafts of simple pictures |
+| Standard | 176 MB | everyday use, a bit quicker than Good |
 | **Good** (default) | 179 MB | most pictures; the sharpest edges in my tests |
-| People | 176 MB | portraits and groups (removes things that are not people) |
+| People | 179 MB + 176 MB helper | portraits and groups: keeps only the people, with the sharp edges of Good. If it finds nobody it acts like Good |
 | Drawings and anime | 176 MB | cartoons and illustrations |
+
+**How the smaller models are improved (1.1):** Fast and Standard use small AIs that see the picture at only 320 pixels, so
+their edges used to be blurry and they sometimes left holes. ClearCut now lets the real photo decide where the edge runs
+(a "guided filter"), fills small holes inside the subject and removes small stray specks. People first finds the people
+with a helper AI and then keeps or drops whole objects (so a dog or a table next to a person disappears, and nothing is cut
+off with a straight line). Good is unchanged.
 
 The models are the free U2-Net / IS-Net models (Apache-2.0) from the [rembg](https://github.com/danielgatis/rembg) project.
 
 ## What to expect (honest notes)
 
 - **Memory:** "Good" needs about 3 GB of free RAM while it works. If a picture fails with a memory message, use Standard or Fast.
+- **Not included:** the newest, most accurate cut-out AIs (BiRefNet) need more than 6 GB of free memory even in their small version, so ClearCut does not offer them yet.
 - **Speed** (on a sandbox processor, small picture): Fast 0.4 s, Standard 1.3 s, Good 2.5 s. Your computer will differ.
 - The AI looks at a version of the picture at most 1800 px wide for the preview; saving uses the full-size picture
   (the mask is enlarged, so extremely fine details like single hairs are only as sharp as the AI's answer).

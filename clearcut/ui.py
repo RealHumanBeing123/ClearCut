@@ -302,9 +302,9 @@ class ModelsDialog(QDialog):
         busy = self.win.downloader is not None
         for key, (status, btn) in self.rows.items():
             ready = models.is_ready(key)
-            part = models.path_of(key).with_name(models.BY_KEY[key].file + ".part")
-            status.setText("Downloaded ✓" if ready else ("Half downloaded" if part.exists() else "Not downloaded"))
-            btn.setText("Downloaded" if ready else ("Continue" if part.exists() else f"Download ({models.BY_KEY[key].size / 1e6:.0f} MB)"))
+            part = next((q for q in (models.path_of(k).with_name(models.BY_KEY[k].file + ".part") for k in models.parts(key)) if q.exists()), None)
+            status.setText("Downloaded ✓" if ready else ("Half downloaded" if part else "Not downloaded"))
+            btn.setText("Downloaded" if ready else ("Continue" if part else f"Download ({models.missing_size(key) / 1e6:.0f} MB)"))
             btn.setEnabled(not ready and not busy)
         self.stop.setEnabled(busy)
         self.progress.setText(self.win.status.text() if busy else "")
@@ -636,7 +636,7 @@ class MainWindow(QMainWindow):
             self.dl_btn.setText("Stop the download")
             self.dl_btn.setVisible(True)
         else:
-            self.dl_btn.setText(f"Download this AI model ({m.size / 1e6:.0f} MB)")
+            self.dl_btn.setText(f"Download this AI model ({models.missing_size(m.key) / 1e6:.0f} MB)")
             self.dl_btn.setVisible(not models.is_ready(m.key))
         self.dl_btn.setEnabled(self.saver is None)
 
@@ -788,7 +788,7 @@ class MainWindow(QMainWindow):
         if self.downloader is None and self.jobs and not models.is_ready(key):
             m = models.BY_KEY[key]
             box = QMessageBox(QMessageBox.Question, "Download the AI model",
-                              f"ClearCut needs the \"{m.label}\" AI model once (about {m.size / 1e6:.0f} MB).\n"
+                              f"ClearCut needs the \"{m.label}\" AI model once (about {models.missing_size(key) / 1e6:.0f} MB).\n"
                               "After that it works without internet.\n\nDownload it now?",
                               QMessageBox.Yes | QMessageBox.No, self)
             box.setInformativeText("You can also download it later with the button under \"AI model\", or from File > Download AI models.")
